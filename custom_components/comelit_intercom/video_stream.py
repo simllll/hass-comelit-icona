@@ -261,6 +261,7 @@ class ComelitStreamManager:
                     auto_timeout=True,
                     rtsp_server=self._server,
                     on_ring=on_ring,
+                    device_model=self._coordinator.server_info.get("model", ""),
                 )
                 try:
                     await session.start_inbound(
