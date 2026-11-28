@@ -492,14 +492,20 @@ def encode_answer_peer(
 ) -> bytes:
     """Encode peer/accept message (action 0x70).
 
-    Wire format (PCAP2-verified for both outbound and inbound):
+    Wire format:
       [prefix LE16] [timestamp LE32] [inner_len BE16] [0x0070 BE16]
-      [caller\\0] [flag 0x01 0x00] [0x0000 if inbound] [0xFFFFFFFF]
+      [caller\\0] [flag 0x01 0x00] [zero padding to a 4-byte boundary] [0xFFFFFFFF]
       [caller\\0] [callee\\0\\0]
 
-    Outbound: callee=entrance_addr, no extra padding before separator.
-    Inbound:  callee=our_base_addr, extra 0x0000 padding before separator.
+    Outbound: callee=entrance_addr. Inbound: callee=our_base_addr.
     Both formats include caller after the separator.
+
+    Padding: like every other VIP payload (rtpc_link, video_config, the device's
+    own CALL_END), the payload is zero-padded to a 4-byte boundary. For 9-char
+    addresses that is 2 bytes. PCAP2 showed it only for inbound; a capture of the
+    official app 7.5.2 against a 6741W (MSVF, fw 2.1.0) shows it for outbound too,
+    and that panel silently drops an unpadded outbound peer/accept (no ACK, no
+    audio, call still ends after 30 s).
 
     Initial call: prefix=0x1840, flag=0x01
     Renewal:      prefix=0x1860, flag=0x00
@@ -513,8 +519,7 @@ def encode_answer_peer(
     buf += struct.pack(">H", 2 + len(inner_payload))  # inner_len = action(2) + payload
     buf += struct.pack(">H", ACTION_PEER)  # 0x0070
     buf += inner_payload
-    if inbound:
-        buf += b"\x00\x00"  # extra padding before separator (PCAP2-verified)
+    buf += bytes(-len(buf) % 4)  # pad to a 4-byte boundary (2 bytes for 9-char addresses)
     buf += b"\xff\xff\xff\xff"
     buf += _null_terminated(caller)
     buf += callee.encode("ascii") + b"\x00\x00"

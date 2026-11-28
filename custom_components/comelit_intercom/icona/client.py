@@ -211,15 +211,11 @@ class IconaBridgeClient:
                     # Device-initiated channel open (seq=1). Parse the
                     # device's request_id from the body and respond with a
                     # COMMAND response so the device knows we accepted it.
-                    # Body: [cdab] [seq=1 LE16] [type LE32] [name...] [req_id LE16] [trailing]
-                    # The request_id is near the end — find it after the channel name.
-                    name_start = 8
-                    try:
-                        name_end = body.index(0, name_start)
-                        dev_req_id = struct.unpack_from("<H", body, name_end + 1)[0]
-                    except (ValueError, struct.error):
-                        # No null terminator — name runs to end minus 3 bytes
-                        dev_req_id = struct.unpack_from("<H", body, len(body) - 3)[0]
+                    # Body: [cdab] [seq=1 LE16] [type LE32] [name, 4 ASCII] [req_id LE16] [trailing]
+                    # e.g. cdab 0100 07000000 "RTPC" 84b8 01 -> req_id 0xB884.
+                    # Channel names are always 4 characters, so req_id sits at offset 12.
+                    # (Searching for a 0x00 after the name misreads ids whose low byte is 0.)
+                    dev_req_id = struct.unpack_from("<H", body, 12)[0] if len(body) >= 14 else 0
                     if is_verbose_logging():
                         _LOGGER.debug(
                             "Device channel open: dev_req_id=0x%04X",
