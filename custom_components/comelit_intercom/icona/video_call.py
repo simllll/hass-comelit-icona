@@ -16,6 +16,7 @@ from .ctpp import ctpp_init_sequence
 from .exceptions import VideoCallError
 from .models import DeviceConfig
 from .protocol import (
+    device_request_ack_timestamp,
     encode_answer_peer,
     encode_call_ack,
     encode_call_accepted,
@@ -84,8 +85,13 @@ class VideoCallSession:
         on_call_end: Callable[[], None] | None = None,
         on_timeout: Callable[[], None] | None = None,
         on_ring: Callable[[dict], None] | None = None,
+        device_model: str = "",
     ) -> None:
         self._client = client
+        # server-info "model". The 6741W (MSVF) needs a slightly different outbound
+        # call (issue #49, docs/PROTOCOL.md §10): no HANGUP/ZERO before peer/accept,
+        # and device requests are ACKed in the request's own tag.
+        self._is_6741w = device_model == "MSVF"
         self._config = config
         self._auto_timeout = auto_timeout
         self._snapshot_only = snapshot_only
@@ -448,11 +454,16 @@ class VideoCallSession:
             # Device ACKs with 0x1800/0x0000. This tells the device we're ready.
             # The 30s lease timer runs from here; CALL_END arrives ~30s later.
             # Session restart on CALL_END is handled in _ctpp_monitor_loop.
-            call_counter += _CTR_INCR_BYTE4
-            hangup_zero = encode_call_response_ack(our_addr, entrance_addr, call_counter, prefix=0x1840)
-            await client.send_binary(ctpp, hangup_zero)
-            if is_verbose_logging():
-                _LOGGER.debug("Sent initial HANGUP/ZERO (call accepted), counter=0x%08X", call_counter)
+            #
+            # 6741W (MSVF): skip it. A capture of the official app 7.5.2 against a
+            # 6741W never sends it, and after it the panel rejects the later
+            # peer/accept: no audio, and the call ends after 30 s (issue #49).
+            if not self._is_6741w:
+                call_counter += _CTR_INCR_BYTE4
+                hangup_zero = encode_call_response_ack(our_addr, entrance_addr, call_counter, prefix=0x1840)
+                await client.send_binary(ctpp, hangup_zero)
+                if is_verbose_logging():
+                    _LOGGER.debug("Sent initial HANGUP/ZERO (call accepted), counter=0x%08X", call_counter)
 
             # Step 10: Set media req_id and start decoder immediately.
             receiver.set_media_req_id(media_req_id)
@@ -689,6 +700,8 @@ class VideoCallSession:
                             if self._on_call_end:
                                 self._on_call_end()
                             return
+                    elif self._is_6741w:
+                        await self._ack_device_request(client, ctpp, our_addr, entrance_addr, resp, action)
                     else:
                         # Keepalive (0x0000) or any other non-CALL_END 0x1840 — bare ACK.
                         async with self._ctpp_lock:
@@ -703,6 +716,8 @@ class VideoCallSession:
                                 sub,
                                 call_counter,
                             )
+                elif msg_type == 0x1860 and self._is_6741w:
+                    await self._ack_device_request(client, ctpp, our_addr, entrance_addr, resp, action)
                 elif msg_type == 0x1860:
                     # Device 0x1860 messages during an active session (e.g.
                     # 0x000A RTPC link that _ack_device_rtpc_link missed, or
@@ -730,6 +745,32 @@ class VideoCallSession:
             pass
         except Exception:
             _LOGGER.debug("CTPP monitor loop error", exc_info=True)
+
+    async def _ack_device_request(
+        self,
+        client: IconaBridgeClient,
+        ctpp: Channel,
+        our_addr: str,
+        entrance_addr: str,
+        resp: bytes,
+        action: int,
+    ) -> None:
+        """ACK a device request in the request's own tag (6741W, docs §10.5).
+
+        Our call counter is left untouched: this ACK does not consume one of our
+        sequence numbers, it only confirms the device's.
+        """
+        device_ts = struct.unpack_from("<I", resp, 2)[0]
+        ack_ts = device_request_ack_timestamp(device_ts, has_payload=action > 0)
+        async with self._ctpp_lock:
+            await client.send_binary(ctpp, encode_call_response_ack(our_addr, entrance_addr, ack_ts))
+        if is_verbose_logging():
+            _LOGGER.debug(
+                "CTPP monitor: ACKed device request 0x%04X/0x%04X in its tag, ts=0x%08X",
+                struct.unpack_from("<H", resp, 0)[0],
+                action,
+                ack_ts,
+            )
 
     def _forward_ring(self, resp: bytes) -> None:
         """Parse a ring frame seen mid-call and forward it to the events manager.

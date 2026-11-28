@@ -448,6 +448,23 @@ def encode_call_response_ack(caller: str, callee: str, timestamp: int, prefix: i
     return bytes(buf)
 
 
+def device_request_ack_timestamp(device_ts: int, has_payload: bool) -> int:
+    """Timestamp for ACKing a request the DEVICE sent (6741W, see docs/PROTOCOL.md §10.5).
+
+    The 4 timestamp bytes act as [tag lo] [tag hi] [sender seq] [last seq seen from
+    the peer]; the high bit of the tag marks the side. The device accepts an ACK only
+    if it carries the request's own tag (high bit flipped) and the request's sequence
+    (+1 if the request had a payload). An ACK built from our own call counter is
+    rejected when the request carries another session's tag (seen after a
+    re-establish, and for 0x1860 keepalives), and the device keeps retransmitting.
+    Live-verified on a 6741W: keepalive ca13 6e0e -> 4a13 0e6e, a67f 6f0e (0x000A)
+    -> 267f 0e70.
+    """
+    raw = struct.pack("<I", device_ts)
+    seen = (raw[2] + (1 if has_payload else 0)) & 0xFF
+    return struct.unpack("<I", bytes([raw[0] ^ 0x80, raw[1], raw[3], seen]))[0]
+
+
 def encode_answer_video_reconfig(
     caller: str,
     apt_addr: str,
