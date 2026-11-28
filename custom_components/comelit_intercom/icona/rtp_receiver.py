@@ -256,17 +256,27 @@ class RtpReceiver:
 
         When a backchannel queue is attached (go2rtc mic audio), real frames
         are sent; otherwise silence (0xD5) fills each 20 ms slot.
+
+        Paced on a fixed 20 ms grid (deadline += 20 ms) rather than sleeping 20 ms
+        after each frame: the latter drifts (measured 48.5 frames/s on a Pi 4), so
+        a real-time mic backlog grows by ~30 ms per second, ~3 s by the end of a
+        90 s call. The backlog is also capped at _MAX_BACKLOG frames (oldest
+        dropped) so a hiccup can't leave a permanent delay.
         """
         ssrc = secrets.randbelow(0x100000000)
         seq = 0
         ts = 0
         _SILENCE = bytes([0xD5] * 160)  # G.711 A-law silence (near-zero signal)
         _BODY_LEN = 12 + 160  # 12-byte RTP header + 160-byte payload
+        _MAX_BACKLOG = 25  # frames (500 ms) of mic audio kept; older ones are dropped
+        deadline = time.monotonic()
         icona_prefix = struct.pack("<BBHH2s", 0x00, 0x06, _BODY_LEN, device_rtpc_req_id, b"\x00\x00")
         try:
             while self._running:
                 payload = _SILENCE
                 if self._backchannel_queue is not None:
+                    while self._backchannel_queue.qsize() > _MAX_BACKLOG:
+                        self._backchannel_queue.get_nowait()
                     with contextlib.suppress(asyncio.QueueEmpty):
                         payload = self._backchannel_queue.get_nowait()
                 rtp_header = struct.pack(
@@ -286,7 +296,8 @@ class RtpReceiver:
                     self._audio_sent_count += 1
                 seq += 1
                 ts = (ts + 160) & 0xFFFFFFFF
-                await asyncio.sleep(0.020)
+                deadline += 0.020
+                await asyncio.sleep(max(0.0, deadline - time.monotonic()))
         except asyncio.CancelledError:
             pass
 
