@@ -9,6 +9,7 @@ import logging
 import secrets
 import struct
 import time
+from collections.abc import Callable
 
 from .const import is_verbose_logging
 from .protocol import HEADER_SIZE, ICONA_BRIDGE_PORT
@@ -113,6 +114,8 @@ class RtpReceiver:
         # Backchannel queue: PCMA payloads received from go2rtc mic input.
         # When set, _audio_send_loop prefers frames from this queue over silence.
         self._backchannel_queue: asyncio.Queue[bytes] | None = None
+        # Optional TCP path for outbound (talk-back) audio, see set_tcp_audio_writer()
+        self._tcp_audio_write: Callable[[bytes], bool] | None = None
 
         # Audio packet counter (for logging/stats)
         self._audio_packet_count = 0
@@ -179,6 +182,18 @@ class RtpReceiver:
         if is_verbose_logging():
             _LOGGER.debug("Backchannel queue attached")
 
+    def set_tcp_audio_writer(self, write: Callable[[bytes], bool]) -> None:
+        """Send talk-back audio over the ICONA TCP connection while media runs over TCP.
+
+        On a 6741W the panel never answers our UDP control packets and streams
+        media over TCP; talk-back sent over UDP then depends on the network
+        (e.g. it does not arrive when HA and the panel are in different
+        subnets). The panel also plays PCMA it receives on its RTPC channel
+        over TCP (verified: test tones sent to the device RTPC channel over TCP
+        were heard at the door and picked up by the panel's own microphone).
+        """
+        self._tcp_audio_write = write
+
     async def start_control(self) -> int:
         """Open UDP socket and send 2 discovery packets.
 
@@ -236,6 +251,9 @@ class RtpReceiver:
     async def _audio_send_loop(self, device_rtpc_req_id: int) -> None:
         """Send PCMA audio frames every 20 ms on the existing UDP socket.
 
+        If a TCP audio writer is set and media arrives over TCP, frames go over
+        the TCP connection instead (see set_tcp_audio_writer()).
+
         When a backchannel queue is attached (go2rtc mic audio), real frames
         are sent; otherwise silence (0xD5) fills each 20 ms slot.
         """
@@ -259,8 +277,12 @@ class RtpReceiver:
                     ts & 0xFFFFFFFF,
                     ssrc,
                 )
-                if self._transport:
-                    self._transport.sendto(icona_prefix + rtp_header + payload[:160])
+                packet = icona_prefix + rtp_header + payload[:160]
+                if self._tcp_audio_write is not None and self._tcp_media_packet_count > 0:
+                    if self._tcp_audio_write(packet):
+                        self._audio_sent_count += 1
+                elif self._transport:
+                    self._transport.sendto(packet)
                     self._audio_sent_count += 1
                 seq += 1
                 ts = (ts + 160) & 0xFFFFFFFF

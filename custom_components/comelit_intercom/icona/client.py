@@ -127,6 +127,17 @@ class IconaBridgeClient:
         except (OSError, ConnectionError) as e:
             raise ConnectionComelitError(f"Send failed: {e}") from e
 
+    def write_media(self, data: bytes) -> bool:
+        """Queue one media packet (e.g. 20 ms of talk-back audio) on the TCP socket.
+
+        Unlike _send() it neither drains nor hex-logs each packet: it is called
+        50 times a second. Returns False when not connected.
+        """
+        if not self._writer or self._writer.is_closing():
+            return False
+        self._writer.write(data)
+        return True
+
     async def _read_packet(self) -> tuple[int, bytes]:
         """Read one full packet. Returns (request_id, body)."""
         if not self._reader:
