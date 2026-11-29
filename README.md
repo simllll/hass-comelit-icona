@@ -154,7 +154,9 @@ dialog on a recent HA).
   (or press the **Answer doorbell** button while it's ringing). Then the mic
   button appears on the WebRTC card and your voice is sent to the entrance over
   go2rtc's ONVIF backchannel. The browser only grants microphone access on a
-  **secure (HTTPS) origin**.
+  **secure (HTTPS) origin**. Home Assistant 2026.11+ shows the mic button only
+  with the **Two-way audio** preview feature enabled (**Settings > System >
+  Labs**); the camera declares two-way audio while **Enable audio** is on.
 
 Example — notify with a snapshot on ring:
 
