@@ -260,26 +260,37 @@ class RtpReceiver:
         Paced on a fixed 20 ms grid (deadline += 20 ms) rather than sleeping 20 ms
         after each frame: the latter drifts (measured 48.5 frames/s on a Pi 4), so
         a real-time mic backlog grows by ~30 ms per second, ~3 s by the end of a
-        90 s call. The backlog is also capped at _MAX_BACKLOG frames (oldest
+        90 s call. The backlog is also capped at _MAX_BACKLOG_BYTES (oldest
         dropped) so a hiccup can't leave a permanent delay.
+
+        Mic payloads are re-chunked into 160-byte (20 ms) frames: go2rtc relays
+        the browser mic in larger packets (1024 bytes = 128 ms seen on #49), and
+        sending only the first 160 bytes of each made the talk-back choppy.
         """
         ssrc = secrets.randbelow(0x100000000)
         seq = 0
         ts = 0
         _SILENCE = bytes([0xD5] * 160)  # G.711 A-law silence (near-zero signal)
         _BODY_LEN = 12 + 160  # 12-byte RTP header + 160-byte payload
-        _MAX_BACKLOG = 25  # frames (500 ms) of mic audio kept; older ones are dropped
+        _MAX_BACKLOG_BYTES = 4000  # 500 ms of mic audio kept; older samples are dropped
         deadline = time.monotonic()
+        mic = bytearray()  # mic samples waiting to be sent, in 20 ms frames
         mic_frames = 0  # frames taken from the backchannel (diagnostics)
+        last_chunk = 0  # size of the last backchannel payload (diagnostics)
         icona_prefix = struct.pack("<BBHH2s", 0x00, 0x06, _BODY_LEN, device_rtpc_req_id, b"\x00\x00")
         try:
             while self._running:
                 payload = _SILENCE
                 if self._backchannel_queue is not None:
-                    while self._backchannel_queue.qsize() > _MAX_BACKLOG:
-                        self._backchannel_queue.get_nowait()
-                    with contextlib.suppress(asyncio.QueueEmpty):
-                        payload = self._backchannel_queue.get_nowait()
+                    while not self._backchannel_queue.empty():
+                        chunk = self._backchannel_queue.get_nowait()
+                        last_chunk = len(chunk)
+                        mic += chunk
+                    if len(mic) > _MAX_BACKLOG_BYTES:
+                        del mic[: len(mic) - _MAX_BACKLOG_BYTES]
+                    if len(mic) >= 160:
+                        payload = bytes(mic[:160])
+                        del mic[:160]
                         mic_frames += 1
                 rtp_header = struct.pack(
                     ">BBHII",
@@ -289,7 +300,7 @@ class RtpReceiver:
                     ts & 0xFFFFFFFF,
                     ssrc,
                 )
-                packet = icona_prefix + rtp_header + payload[:160]
+                packet = icona_prefix + rtp_header + payload
                 if self._tcp_audio_write is not None and self._tcp_media_packet_count > 0:
                     if self._tcp_audio_write(packet):
                         self._audio_sent_count += 1
@@ -299,10 +310,10 @@ class RtpReceiver:
                 seq += 1
                 if is_verbose_logging() and seq % 250 == 0:  # every 5 s
                     _LOGGER.debug(
-                        "Talk-back: %d frames sent (%d from mic, last mic frame %d bytes) via %s",
+                        "Talk-back: %d frames sent (%d from mic, last mic packet %d bytes) via %s",
                         self._audio_sent_count,
                         mic_frames,
-                        len(payload) if payload is not _SILENCE else 0,
+                        last_chunk,
                         "TCP" if self._tcp_audio_write is not None and self._tcp_media_packet_count > 0 else "UDP",
                     )
                 ts = (ts + 160) & 0xFFFFFFFF
