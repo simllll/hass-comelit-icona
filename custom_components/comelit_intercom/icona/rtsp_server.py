@@ -113,6 +113,7 @@ class LocalRtspServer:
         # audio sender drains this and forwards it to the device for real
         # mic→visitor talk during an answered call.
         self.backchannel_queue: asyncio.Queue[bytes] = asyncio.Queue(maxsize=500)
+        self._backchannel_rx = 0  # backchannel RTP packets received (diagnostics)
         # RTP pass-through queue: raw video RTP packets forwarded with
         # header rewrite only (no NAL reassembly / FU-A re-fragmentation).
         self.rtp_queue: asyncio.Queue[bytes] = asyncio.Queue(maxsize=500)
@@ -680,6 +681,11 @@ class LocalRtspServer:
         cc = rtp[0] & 0x0F
         has_ext = (rtp[0] >> 4) & 0x01
         pt = rtp[1] & 0x7F
+        self._backchannel_rx += 1
+        if is_verbose_logging() and (self._backchannel_rx == 1 or self._backchannel_rx % 250 == 0):
+            _LOGGER.debug(
+                "Backchannel RTP #%d from client: PT=%d, %d bytes", self._backchannel_rx, pt, len(rtp)
+            )
         if pt not in (0, 8):  # only G.711 PCMU/PCMA
             return
         offset = 12 + 4 * cc

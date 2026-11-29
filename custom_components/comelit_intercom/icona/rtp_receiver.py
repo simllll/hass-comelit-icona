@@ -270,6 +270,7 @@ class RtpReceiver:
         _BODY_LEN = 12 + 160  # 12-byte RTP header + 160-byte payload
         _MAX_BACKLOG = 25  # frames (500 ms) of mic audio kept; older ones are dropped
         deadline = time.monotonic()
+        mic_frames = 0  # frames taken from the backchannel (diagnostics)
         icona_prefix = struct.pack("<BBHH2s", 0x00, 0x06, _BODY_LEN, device_rtpc_req_id, b"\x00\x00")
         try:
             while self._running:
@@ -279,6 +280,7 @@ class RtpReceiver:
                         self._backchannel_queue.get_nowait()
                     with contextlib.suppress(asyncio.QueueEmpty):
                         payload = self._backchannel_queue.get_nowait()
+                        mic_frames += 1
                 rtp_header = struct.pack(
                     ">BBHII",
                     0x80,  # V=2, P=0, X=0, CC=0
@@ -295,6 +297,14 @@ class RtpReceiver:
                     self._transport.sendto(packet)
                     self._audio_sent_count += 1
                 seq += 1
+                if is_verbose_logging() and seq % 250 == 0:  # every 5 s
+                    _LOGGER.debug(
+                        "Talk-back: %d frames sent (%d from mic, last mic frame %d bytes) via %s",
+                        self._audio_sent_count,
+                        mic_frames,
+                        len(payload) if payload is not _SILENCE else 0,
+                        "TCP" if self._tcp_audio_write is not None and self._tcp_media_packet_count > 0 else "UDP",
+                    )
                 ts = (ts + 160) & 0xFFFFFFFF
                 deadline += 0.020
                 await asyncio.sleep(max(0.0, deadline - time.monotonic()))
