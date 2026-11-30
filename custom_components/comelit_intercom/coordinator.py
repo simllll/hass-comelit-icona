@@ -45,6 +45,7 @@ from .fcm_push import signal_snapshot
 from .icona.channels import Channel, ChannelType
 from .icona.client import IconaBridgeClient as SharedIconaClient
 from .icona.ctpp import _VIP_ACK_TS_INCR, ctpp_init_sequence
+from .icona.exceptions import ComelitError
 from .icona.protocol import decode_json_body, is_json_body
 from .video_stream import ComelitStreamManager
 
@@ -62,6 +63,15 @@ _FRCG_POLL = 60.0
 # rcg-get-params reply.
 _FRCG_OPEN_TIMEOUT = 5.0
 _FRCG_REPLY_TIMEOUT = 5.0
+# Retries of the FRCG open on one connection when it fails: after 60 s, then
+# doubling (60, 120, 240, 480, 960 s, about 31 min in all), then once an hour.
+# Spaced out because a reply that arrives after the timeout still goes to
+# whatever open is pending then (the client matches open replies to the first
+# pending one). The next connection starts again at once: a reply to the old
+# socket can't reach it.
+_FRCG_RETRY_START = 60.0
+_FRCG_RETRIES = 5
+_FRCG_RETRY_SLOW = 3600.0
 
 # CTPP re-registration cadence. The panel silently expires our ring
 # registration if we don't periodically re-assert it — after which the socket
@@ -73,6 +83,13 @@ _KEEPALIVE_INTERVAL = 120
 # (network blip, reboot); we keep retrying (5s → … → 60s cap) until it's back.
 _RECONNECT_BACKOFF_START = 5
 _RECONNECT_BACKOFF_MAX = 60
+
+
+def _frcg_retry_pause(tries: int) -> float:
+    """Pause before the next FRCG open after *tries* failed ones (>= 1)."""
+    if tries <= _FRCG_RETRIES:
+        return _FRCG_RETRY_START * 2 ** (tries - 1)
+    return _FRCG_RETRY_SLOW
 
 
 def _as_float(value: Any) -> float | None:
@@ -139,12 +156,11 @@ class ComelitDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # Set on entry unload so the (now indefinite) reconnect loop stops.
         self._shutdown = False
         # Face recognition (FRCG, opt-in): reader task on the shared connection,
-        # the last parameters reported by the monitor (enable, threshold) and a
-        # flag set when the monitor did not answer the channel open. Not retried
-        # on every reconnect: a late answer would be matched to the next channel
-        # open (see _frcg_run).
+        # the last parameters reported by the monitor (enable, threshold) and
+        # how many channel opens failed since the last success (for the log,
+        # see _frcg_open).
         self._frcg_task: asyncio.Task[None] | None = None
-        self._frcg_unsupported = False
+        self._frcg_open_failures = 0
         self.face_params: dict[str, Any] = {}
 
         # Live-video/snapshot manager reuses the shared connection's CTPP.
@@ -450,13 +466,10 @@ class ComelitDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         """(Re)start the face-recognition reader on the shared connection.
 
         Opt-in, and skipped when server-info is known and does not advertise
-        the channel, or after the monitor once failed to answer the open. Must
-        never raise: it runs at the end of _connect_shared.
+        the channel. Must never raise: it runs at the end of _connect_shared.
         """
         self._cancel_frcg()
-        if self._frcg_unsupported or not self.entry.options.get(
-            CONF_FACE_RECOGNITION, False
-        ):
+        if not self.entry.options.get(CONF_FACE_RECOGNITION, False):
             return
         caps = self.server_info.get("capabilities")
         if isinstance(caps, list) and _FRCG_CAPABILITY not in caps:
@@ -478,34 +491,8 @@ class ComelitDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         no CTPP involvement): the client's receive loop already queues JSON for
         an open channel, so this task only drains that queue.
         """
-        # The client matches an open reply to the first pending open, so this
-        # one must not overlap a video start's opens: take the CTPP lock,
-        # briefly. On failure drop the half-open entry so it can't capture a
-        # later open's reply. After a timeout don't retry on every reconnect: a
-        # reply arriving later still lands on whatever open is pending then.
-        try:
-            async with self._ctpp_lock:
-                channel = await asyncio.wait_for(
-                    client.open_channel(
-                        _FRCG_CHANNEL, ChannelType.UAUT, wire_name=_FRCG_CHANNEL
-                    ),
-                    timeout=_FRCG_OPEN_TIMEOUT,
-                )
-        except asyncio.CancelledError:
-            client.remove_channel(_FRCG_CHANNEL)
-            raise
-        except TimeoutError:
-            client.remove_channel(_FRCG_CHANNEL)
-            self._frcg_unsupported = True
-            _LOGGER.warning(
-                "Face recognition channel (FRCG) did not open within %.0fs; "
-                "not retried until the integration is reloaded",
-                _FRCG_OPEN_TIMEOUT,
-            )
-            return
-        except Exception as err:  # noqa: BLE001
-            client.remove_channel(_FRCG_CHANNEL)
-            _LOGGER.debug("FRCG open failed: %s", str(err) or type(err).__name__)
+        channel = await self._frcg_open(client)
+        if channel is None:
             return
         if channel.server_channel_id == 0:
             _LOGGER.debug("FRCG opened without a channel id: not listening")
@@ -531,6 +518,80 @@ class ComelitDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 str(err) or type(err).__name__,
             )
         await self._frcg_read_loop(client, channel)
+
+    async def _frcg_open(self, client: SharedIconaClient) -> Channel | None:
+        """Open the FRCG channel, retrying on this connection while it lasts.
+
+        The client matches an open reply to the first pending open, so this one
+        must not overlap a video start's opens: take the CTPP lock, briefly. On
+        failure drop the half-open entry so it can't capture a later open's
+        reply. The monitor does not always answer (seen on a 6741W during
+        network blips, e.g. right after a reconnect): rather than leave face
+        events off until a reload, retry with spaced pauses (_frcg_retry_pause).
+        Returns None when the connection is gone or replaced (the next one
+        starts again at once) or on shutdown.
+        """
+        tries = 0
+        while True:
+            if tries:
+                await asyncio.sleep(_frcg_retry_pause(tries))
+            if (
+                self._shutdown
+                or not client.connected
+                or client is not self._shared_client
+            ):
+                return None
+            error: Exception | None = None
+            try:
+                async with self._ctpp_lock:
+                    channel = await asyncio.wait_for(
+                        client.open_channel(
+                            _FRCG_CHANNEL, ChannelType.UAUT, wire_name=_FRCG_CHANNEL
+                        ),
+                        timeout=_FRCG_OPEN_TIMEOUT,
+                    )
+            except asyncio.CancelledError:
+                client.remove_channel(_FRCG_CHANNEL)
+                raise
+            except Exception as err:  # noqa: BLE001
+                # The reply may have landed just as the wait ran out: keep it.
+                channel = client.get_channel(_FRCG_CHANNEL)
+                if channel is None:
+                    client.remove_channel(_FRCG_CHANNEL)
+                    error = err
+            if channel is not None:
+                if self._frcg_open_failures:
+                    _LOGGER.info(
+                        "Face recognition channel (FRCG) open after %d failed "
+                        "attempt(s)",
+                        self._frcg_open_failures,
+                    )
+                    self._frcg_open_failures = 0
+                return channel
+            if not client.connected or client is not self._shared_client:
+                # Lost with the connection: the next one opens it again.
+                return None
+            self._frcg_open_failures += 1
+            tries += 1
+            reason = (
+                f"no answer within {_FRCG_OPEN_TIMEOUT:.0f}s"
+                if isinstance(error, TimeoutError)
+                else str(error) or type(error).__name__
+            )
+            expected = isinstance(error, TimeoutError | ComelitError | OSError)
+            # Warn at the first failure of a run, when the retries slow down to
+            # hourly, and for any unexpected error; the rest at debug.
+            loud = (
+                self._frcg_open_failures == 1
+                or tries == _FRCG_RETRIES + 1
+                or not expected
+            )
+            (_LOGGER.warning if loud else _LOGGER.debug)(
+                "Face recognition channel (FRCG) did not open (%s); retrying in %.0fs",
+                reason,
+                _frcg_retry_pause(tries),
+                exc_info=error if not expected else None,
+            )
 
     async def _frcg_read_loop(
         self, client: SharedIconaClient, channel: Channel
