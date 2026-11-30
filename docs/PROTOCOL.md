@@ -157,6 +157,108 @@ NALs. Sequence: `call_init 0x18C0/0x0028` → `codec 0x1840/0x0008` →
 Depacketise (reorder by RTP seq, reassemble FU-A) → Annex-B H.264 → 320×240.
 No RTSP URL is exposed unless `rtsp-camera-address-book` is populated.
 
+## 10. Calls, audio and video on a 6741W (MSVF, fw 2.1.0)
+
+Notes from an independent client tested live against a **Mini ViP 6741W** (kit mode,
+`model: MSVF`, firmware `2.1.0`), cross-checked against a capture of the **official
+Android app 7.5.2** (PCAPdroid) and the symbol names of the app's native library
+`libvipcomelit.so` (C++ symbols are not stripped). Addresses below are kit-mode
+(`SB…`); tokens, serials and IDs from the capture are omitted.
+
+### 10.1 VIP payload layout
+
+The 16-bit field after the timestamp (`action` in this codebase) is the **payload
+length**, counting a 2-byte payload **type** and the payload. The payload is then
+zero-padded to a **4-byte boundary** before `FF FF FF FF`:
+
+| message | len | type | payload | padding |
+|---|---|---|---|---|
+| peer/accept (voice status) | `000e` | `0070` | `caller\0` + flag + `00` | 2 |
+| rtpc_link | `000a` | `0011` | 8 bytes | 2 |
+| video_config | `001a` | `0011` | 24 bytes | 2 |
+| CALL_END (device) | `0003` | `000e` | `00` | 1 |
+| call ack | `0008` | `0003` | 6 bytes | 0 |
+
+An empty `0x1840` (len `0000`) is a bare request; the device uses it as keepalive.
+
+### 10.2 What the messages mean
+
+From the app's symbol names (`CallFsm::start_audiorx` → `csp_send_mediareq`,
+`CallFsm::start_videorx` → `csp_send_mediareq26`, `CallFsm::start_fonica` →
+`csp_send_voicestatus`, `CallFsm::handle_mediareq` → `RtpDispatcher::startAudioTX`):
+
+- **Type `0x0011` is a media request**: `[medium] [transport] [IPv4, 4 bytes] [channel LE16] …`.
+  Medium `0x18` = audio, `0x14` = video; the high bit means *stop* (`0x98`, `0x94`,
+  `0x9c` = audio+video). So `encode_rtpc_link` is the **audio RX request** (on RTPC1)
+  and `encode_video_config` the video request. The device's own `0x18` request (its
+  "RTPC link") names the channel the app sends its **microphone** audio to.
+- **Type `0x0070` is the voice status** — the app's handset button. Flag `01` = voice
+  on, `00` = off. After "on" the panel switches its microphone on (the red LED next to
+  the "conversation" icon lights up) and sends PCMA ~2 s later. The renewal variant
+  `0x1860/0x0070` with flag `00` therefore switches voice **off**.
+- `ComelitEngine::sysVipRequestRxAudio` only acts in the incoming-ringing state
+  (`CallFsm::st_in_alerting`): it is the "listen before answering" feature.
+
+### 10.3 Call limits
+
+- Without voice status "on" the panel ends the call (`0x1840`, len 3, type `0x000e`)
+  after **30 s**.
+- With voice on it ends it **~90 s after voice on** (measured: on at 10.5 s, first
+  audio 12.4 s, CALL_END 101 s). Switching voice off again does not shorten it.
+- The app's 52 s capture has no CALL_END and no renewal at all.
+
+### 10.4 Outbound "look at the door" with audio on the 6741W
+
+The working order (as in the app capture):
+
+1. call init, UDPM, codec exchange (skip device `0x1860`/`0x1800`, as `_run_codec_exchange` does)
+2. open RTPC1/RTPC2, send the audio request (`rtpc_link`)
+3. ACK the device's `0x1840/0x000A`, then send `video_config`
+4. send peer/accept (voice on) — **padded** (§10.1)
+
+Result: PCMA (PT 8, 172-byte RTP, 50/s) on RTPC1 over TCP, no 30 s limit.
+
+Two things break this on the 6741W:
+
+- An **unpadded** peer/accept is silently dropped (no ACK; the device's ACK counter
+  stays at our previous sequence number).
+- The **empty `0x1840` "HANGUP/ZERO"** sent before peer/accept. The app 7.5.2 capture
+  never sends it, and after it this panel rejects the voice status. Your 6742W PCAP
+  shows the app sending it, so this is probably model- or firmware-dependent.
+
+### 10.5 The counter field and ACKs
+
+The 4 "timestamp" bytes behave like a sequence/ack pair:
+`[tag lo] [tag hi] [sender's sequence] [last sequence seen from the peer]`; the high
+bit of the tag marks the side. The device ACKs our frames with the same tag (bit
+flipped) and the two sequence bytes swapped. It accepts an ACK from us only if it
+carries **its** tag (bit flipped) and **its** sequence (+1 if the request had a
+payload, like a TCP ack), e.g. keepalive `ca13 6e0e` → ACK `4a13 0e6e`,
+`a67f 6f0e 000a…` → `267f 0e70` (both accepted live). After a re-establish the device
+still sends requests with the previous session's tag (seen: `0x1860/0x000A`); an ACK
+built from our own (new) call counter was not accepted and the device kept
+retransmitting until we ACKed with its tag.
+
+### 10.6 Video formats
+
+| request | delivered |
+|---|---|
+| main 640×480, second 320×240, 15 fps (as `encode_video_config`) | 320×240, ~10 fps |
+| app "HD": main 800×480, second 800×480, rate field `1000`, 16 fps | **640×240 fields, 16 fps** |
+
+The HD stream is interlaced fields: display at 4:3 (stretch vertically). Sending the
+HD request mid-call (as the app does when switching) only raised the frame rate here;
+requesting it at call setup changes the resolution. The 4 bytes after `ffff` are the
+"rate" field (`0` / `1000`).
+
+### 10.7 Small things
+
+- Device-initiated channel open: `cdab 0100 <type LE32> <4-char name> <req_id LE16> 01`,
+  so the id is at offset 12.
+- UDP control: the app's sequence byte starts at `0xF0`; the panel answers with byte 10
+  = `01` and the same sequence. Against this panel our (byte-identical) UDP control
+  packets from a Linux host were never answered, so media fell back to TCP — unclear why.
+
 ## Firmware differences (why no heavy abstraction layer)
 
 The core protocol (framing, channels, auth, config, door open, VIP signalling,
