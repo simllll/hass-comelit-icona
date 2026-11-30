@@ -9,6 +9,7 @@ import logging
 import secrets
 import struct
 import time
+from collections.abc import Callable
 
 from .const import is_verbose_logging
 from .protocol import HEADER_SIZE, ICONA_BRIDGE_PORT
@@ -113,6 +114,8 @@ class RtpReceiver:
         # Backchannel queue: PCMA payloads received from go2rtc mic input.
         # When set, _audio_send_loop prefers frames from this queue over silence.
         self._backchannel_queue: asyncio.Queue[bytes] | None = None
+        # Optional TCP path for outbound (talk-back) audio, see set_tcp_audio_writer()
+        self._tcp_audio_write: Callable[[bytes], bool] | None = None
 
         # Audio packet counter (for logging/stats)
         self._audio_packet_count = 0
@@ -179,6 +182,18 @@ class RtpReceiver:
         if is_verbose_logging():
             _LOGGER.debug("Backchannel queue attached")
 
+    def set_tcp_audio_writer(self, write: Callable[[bytes], bool]) -> None:
+        """Send talk-back audio over the ICONA TCP connection while media runs over TCP.
+
+        On a 6741W the panel never answers our UDP control packets and streams
+        media over TCP; talk-back sent over UDP then depends on the network
+        (e.g. it does not arrive when HA and the panel are in different
+        subnets). The panel also plays PCMA it receives on its RTPC channel
+        over TCP (verified: test tones sent to the device RTPC channel over TCP
+        were heard at the door and picked up by the panel's own microphone).
+        """
+        self._tcp_audio_write = write
+
     async def start_control(self) -> int:
         """Open UDP socket and send 2 discovery packets.
 
@@ -236,21 +251,47 @@ class RtpReceiver:
     async def _audio_send_loop(self, device_rtpc_req_id: int) -> None:
         """Send PCMA audio frames every 20 ms on the existing UDP socket.
 
+        If a TCP audio writer is set and media arrives over TCP, frames go over
+        the TCP connection instead (see set_tcp_audio_writer()).
+
         When a backchannel queue is attached (go2rtc mic audio), real frames
         are sent; otherwise silence (0xD5) fills each 20 ms slot.
+
+        Paced on a fixed 20 ms grid (deadline += 20 ms) rather than sleeping 20 ms
+        after each frame: the latter drifts (measured 48.5 frames/s on a Pi 4), so
+        a real-time mic backlog grows by ~30 ms per second, ~3 s by the end of a
+        90 s call. The backlog is also capped at _MAX_BACKLOG_BYTES (oldest
+        dropped) so a hiccup can't leave a permanent delay.
+
+        Mic payloads are re-chunked into 160-byte (20 ms) frames: go2rtc relays
+        the browser mic in larger packets (1024 bytes = 128 ms seen on #49), and
+        sending only the first 160 bytes of each made the talk-back choppy.
         """
         ssrc = secrets.randbelow(0x100000000)
         seq = 0
         ts = 0
         _SILENCE = bytes([0xD5] * 160)  # G.711 A-law silence (near-zero signal)
         _BODY_LEN = 12 + 160  # 12-byte RTP header + 160-byte payload
+        _MAX_BACKLOG_BYTES = 4000  # 500 ms of mic audio kept; older samples are dropped
+        deadline = time.monotonic()
+        mic = bytearray()  # mic samples waiting to be sent, in 20 ms frames
+        mic_frames = 0  # frames taken from the backchannel (diagnostics)
+        last_chunk = 0  # size of the last backchannel payload (diagnostics)
         icona_prefix = struct.pack("<BBHH2s", 0x00, 0x06, _BODY_LEN, device_rtpc_req_id, b"\x00\x00")
         try:
             while self._running:
                 payload = _SILENCE
                 if self._backchannel_queue is not None:
-                    with contextlib.suppress(asyncio.QueueEmpty):
-                        payload = self._backchannel_queue.get_nowait()
+                    while not self._backchannel_queue.empty():
+                        chunk = self._backchannel_queue.get_nowait()
+                        last_chunk = len(chunk)
+                        mic += chunk
+                    if len(mic) > _MAX_BACKLOG_BYTES:
+                        del mic[: len(mic) - _MAX_BACKLOG_BYTES]
+                    if len(mic) >= 160:
+                        payload = bytes(mic[:160])
+                        del mic[:160]
+                        mic_frames += 1
                 rtp_header = struct.pack(
                     ">BBHII",
                     0x80,  # V=2, P=0, X=0, CC=0
@@ -259,12 +300,25 @@ class RtpReceiver:
                     ts & 0xFFFFFFFF,
                     ssrc,
                 )
-                if self._transport:
-                    self._transport.sendto(icona_prefix + rtp_header + payload[:160])
+                packet = icona_prefix + rtp_header + payload
+                if self._tcp_audio_write is not None and self._tcp_media_packet_count > 0:
+                    if self._tcp_audio_write(packet):
+                        self._audio_sent_count += 1
+                elif self._transport:
+                    self._transport.sendto(packet)
                     self._audio_sent_count += 1
                 seq += 1
+                if is_verbose_logging() and seq % 250 == 0:  # every 5 s
+                    _LOGGER.debug(
+                        "Talk-back: %d frames sent (%d from mic, last mic packet %d bytes) via %s",
+                        self._audio_sent_count,
+                        mic_frames,
+                        last_chunk,
+                        "TCP" if self._tcp_audio_write is not None and self._tcp_media_packet_count > 0 else "UDP",
+                    )
                 ts = (ts + 160) & 0xFFFFFFFF
-                await asyncio.sleep(0.020)
+                deadline += 0.020
+                await asyncio.sleep(max(0.0, deadline - time.monotonic()))
         except asyncio.CancelledError:
             pass
 

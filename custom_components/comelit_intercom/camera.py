@@ -15,11 +15,17 @@ import time
 from typing import Any
 
 from homeassistant.components.camera import Camera, CameraEntityFeature
+
+try:  # Home Assistant 2026.11+: lets the frontend show the mic button
+    from homeassistant.components.camera import CameraEntityCapabilities
+except ImportError:  # older cores: no two-way audio in the frontend
+    CameraEntityCapabilities = None
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
+from .const import CONF_ENABLE_AUDIO
 from .coordinator import ComelitDataUpdateCoordinator
 from .entity import ComelitEntity
 from .events import address_matches
@@ -74,6 +80,13 @@ class ComelitEntranceCamera(ComelitEntity, Camera):
         self._entrance = entrance_address
         self._attr_name = name
         self._attr_unique_id = f"{coordinator.entry.unique_id}_camera_{entrance_address}"
+        if CameraEntityCapabilities is not None:
+            # Talk-back goes over go2rtc's ONVIF backchannel of our RTSP stream
+            # (WebRTC only). HA shows the mic button only with this flag and the
+            # "Two-way audio" preview feature enabled in Settings > System > Labs.
+            self._attr_camera_entity_capabilities = CameraEntityCapabilities(
+                two_way_audio=coordinator.entry.options.get(CONF_ENABLE_AUDIO, True)
+            )
         self._image: bytes | None = None
         self._image_ts = 0.0
         self._lock = asyncio.Lock()

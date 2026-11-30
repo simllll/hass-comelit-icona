@@ -334,6 +334,9 @@ class VideoCallSession:
                 media_req_id=0,  # set later after RTPC2 opens
                 udpm_token=udpm_token,
             )
+            if self._is_6741w:
+                # 6741W: media runs over TCP, send talk-back over TCP too (#49)
+                receiver.set_tcp_audio_writer(client.write_media)
             if not self._snapshot_only:
                 if self._rtsp_server and self._external_rtsp:
                     # Reuse coordinator-owned persistent RTSP server
@@ -1023,6 +1026,9 @@ class VideoCallSession:
                 media_req_id=0,
                 udpm_token=udpm_token,
             )
+            if self._is_6741w:
+                # 6741W: media runs over TCP, send talk-back over TCP too (#49)
+                receiver.set_tcp_audio_writer(client.write_media)
             if self._rtsp_server and self._external_rtsp:
                 self._rtsp_server.reset()
                 rtsp_server = self._rtsp_server
