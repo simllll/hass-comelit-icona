@@ -4,6 +4,20 @@ This file is maintained automatically by
 [release-please](https://github.com/googleapis/release-please) from
 [Conventional Commit](https://www.conventionalcommits.org/) messages.
 
+## [1.14.0](https://github.com/simllll/hass-comelit-icona/compare/v1.13.3...v1.14.0) (2026-12-01)
+
+
+### Features
+
+* face recognition events via the FRCG channel ([#72](https://github.com/simllll/hass-comelit-icona/issues/72)) ([e45ce1e](https://github.com/simllll/hass-comelit-icona/commit/e45ce1e5acb71a00106129f68229bc93a7ea8e28))
+
+
+### Bug Fixes
+
+* drop aiohttp from manifest requirements ([#74](https://github.com/simllll/hass-comelit-icona/issues/74)) ([a511480](https://github.com/simllll/hass-comelit-icona/commit/a511480ca3f3a8021fe580c48d98249e172240ac))
+* outbound audio on the 6741W (MSVF) — skip HANGUP/ZERO, ACK device requests in their tag ([#81](https://github.com/simllll/hass-comelit-icona/issues/81)) ([6d60e1d](https://github.com/simllll/hass-comelit-icona/commit/6d60e1dae6d406fee3f54cc8e6d4141f09dc92c5))
+* talk-back over TCP on the 6741W (MSVF) when media runs over TCP ([#82](https://github.com/simllll/hass-comelit-icona/issues/82)) ([01b76ee](https://github.com/simllll/hass-comelit-icona/commit/01b76eedc11084d459f7af046df071d0db86bce3))
+
 ## [1.13.3](https://github.com/simllll/hass-comelit-icona/compare/v1.13.2...v1.13.3) (2026-09-22)
 
 
