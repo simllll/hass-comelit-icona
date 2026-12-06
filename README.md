@@ -34,7 +34,9 @@ for ring notifications).
 - 🎙️ **Two-way audio (talk-back)** — hear the entrance and talk back from the
   browser over go2rtc's WebRTC. Answer an incoming call automatically
   (`Auto-answer`) or with the **Answer doorbell** button, then use the mic
-  button on a WebRTC card. Opt-in; off by default.
+  button on a WebRTC card. Opt-in; off by default. On Home Assistant 2026.11+
+  enable **Two-way audio** under **Settings > System > Labs** first, or the mic
+  button won't show.
 - 🔑 **Dedicated identity** — use a Home Assistant user paired via the app so it
   doesn't clash with your phone or the wall monitor (needed for local events).
 - 📈 **Sensors** — connectivity, ringing, last ring, ring count, events source.
@@ -44,8 +46,9 @@ for ring notifications).
 ## Supported devices
 
 Comelit ViP intercoms exposing the ICONA Bridge (port 64100). Developed and
-verified against a **6742W "Mini ViP handsfree Wifi"** (firmware 2.3.1); other
-ViP models that speak ICONA should work. See
+verified against a **6742W "Mini ViP handsfree Wifi"** (firmware 2.3.1); audio
+and talk-back are also confirmed on a **6741W** (firmware 2.1.0). Other ViP
+models that speak ICONA should work. See
 [`docs/PROTOCOL.md`](docs/PROTOCOL.md) for protocol details and firmware notes.
 
 ## Installation
